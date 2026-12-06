@@ -1,12 +1,8 @@
 import logging
 import time
 import json
-import asyncio
-import threading
 import os
-from contextlib import closing
-from collections import defaultdict
-from flask import Flask
+from flask import Flask, request
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder, ContextTypes, CommandHandler,
@@ -15,14 +11,12 @@ from telegram.ext import (
 from telegram.error import TelegramError, Forbidden
 
 # ==================== تنظیمات ====================
-# توکن و کانال‌ها را اینجا وارد کنید
 BOT_TOKEN = "توکن_ربات_خود_را_اینجا_بگذارید"
 CHANNEL_IDS = ["@your_channel_1", "-1001234567890"]
 CHANNEL_LINKS = ["https://t.me/your_channel_1", "https://t.me/your_channel_2"]
 
-# آدرس سرویس شما در رندر (بعد از ساخت سرویس در رندر این را پر کنید)
-# مثال: https://my-telegram-bot.onrender.com
-RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://YOUR-APP-NAME.onrender.com")
+# ⚠️ این آدرس را بعد از ساخت پروژه در Vercel اینجا بگذارید
+WEBHOOK_URL = "https://your-vercel-app.vercel.app" 
 
 TOTAL_QUESTIONS = 24
 MIN_QUESTIONS_PER_LEVEL = 2
@@ -30,16 +24,6 @@ TIME_LIMITS = {"A1": 45, "A2": 45, "B1": 60, "B2": 60, "C1": 90, "C2": 90}
 
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-# ==================== وب‌سرور برای بیدار نگه داشتن رندر ====================
-flask_app = Flask(__name__)
-
-@flask_app.route('/')
-def health_check():
-    return "Bot is running!", 200
-
-def run_flask():
-    flask_app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 8080)))
 
 # ==================== بانک سوالات ====================
 QUESTIONS = {
@@ -117,72 +101,28 @@ DESCRIPTIONS = {
     "C2": "تسلط کامل — تقریباً در سطح گویشور بومی هستید.",
 }
 
-# ==================== حافظه موقت برای رندر (بدون دیتابیس) ====================
-# در رندر رایگان فایل‌ها پاک می‌شوند، پس وضعیت را در RAM نگه می‌داریم
+# ==================== حافظه موقت ====================
 user_sessions = {}
 active_timers = {}
 
-def get_user_state(user_id):
-    return user_sessions.get(user_id)
-
-def save_user_state(user_id, state):
-    user_sessions[user_id] = state
-
+def get_user_state(user_id): return user_sessions.get(user_id)
+def save_user_state(user_id, state): user_sessions[user_id] = state
 def delete_user_state(user_id):
-    if user_id in user_sessions:
-        del user_sessions[user_id]
+    if user_id in user_sessions: del user_sessions[user_id]
 
 def cancel_timer(user_id):
     task = active_timers.pop(user_id, None)
-    if task and not task.done():
-        task.cancel()
+    if task and not task.done(): task.cancel()
 
-# ==================== مدیریت تایمر ====================
-async def countdown_task(user_id: int, deadline: float, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        while True:
-            remaining = int(deadline - time.time())
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(5, remaining))
-        await on_timeout(user_id, context)
-    except asyncio.CancelledError:
-        pass
-
-async def on_timeout(user_id: int, context: ContextTypes.DEFAULT_TYPE):
-    state = get_user_state(user_id)
-    if not state or state.get("finished") or not state.get("current_q_key"):
-        return
-
-    lvl = state["current_q_key"].split(":", 1)[0]
-    state["answers"].append({"level": lvl, "correct": False, "timeout": True})
-    state["current_level_idx"] = max(state["current_level_idx"] - 1, 0)
-    state["current_q_key"] = ""
-    save_user_state(user_id, state)
-
-    try:
-        await context.bot.send_message(chat_id=user_id, text="⏱ زمان تمام شد! این سوال نادرست ثبت شد.")
-    except TelegramError:
-        pass
-
-    if len(state["answers"]) >= TOTAL_QUESTIONS:
-        await finish_quiz(user_id, context)
-    else:
-        await send_next_question(user_id, context)
-
-# ==================== بررسی عضویت ====================
+# ==================== توابع اصلی ربات ====================
 async def check_membership(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
     for channel_id in CHANNEL_IDS:
         try:
             member = await context.bot.get_chat_member(chat_id=channel_id, user_id=user_id)
-            if member.status in ('left', 'kicked'):
-                return False
-        except (TelegramError, Forbidden) as e:
-            logger.error(f"Membership check failed: {e}")
-            return False
+            if member.status in ('left', 'kicked'): return False
+        except (TelegramError, Forbidden): return False
     return True
 
-# ==================== انتخاب سوال ====================
 def pick_next_question(level_idx: int, asked_keys: set) -> tuple:
     levels_to_try = [level_idx]
     if level_idx > 0: levels_to_try.append(level_idx - 1)
@@ -192,61 +132,44 @@ def pick_next_question(level_idx: int, asked_keys: set) -> tuple:
         lvl = LEVEL_ORDER[li]
         for q in QUESTIONS[lvl]:
             key = f"{lvl}:{q['q']}"
-            if key not in asked_keys:
-                return li, lvl, q, key
+            if key not in asked_keys: return li, lvl, q, key
     return None, None, None, None
 
-# ==================== ارسال سوال ====================
 async def send_next_question(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     state = get_user_state(user_id)
-    if not state or state.get("finished"):
-        return
-
+    if not state or state.get("finished"): return
     if len(state["answers"]) >= TOTAL_QUESTIONS:
-        await finish_quiz(user_id, context)
-        return
+        await finish_quiz(user_id, context); return
 
     li, lvl, q, key = pick_next_question(state["current_level_idx"], set(state["asked"]))
     if q is None:
-        await finish_quiz(user_id, context)
-        return
+        await finish_quiz(user_id, context); return
 
     state["asked"].append(key)
     time_limit = TIME_LIMITS.get(lvl, 60)
-    deadline = time.time() + time_limit
     state["current_q_key"] = key
-    state["question_sent_at"] = deadline
+    state["question_sent_at"] = time.time() + time_limit
     save_user_state(user_id, state)
 
     q_num = len(state["answers"]) + 1
     text = f"📝 سوال {q_num} از {TOTAL_QUESTIONS}  [{lvl}]\n\n{q['q']}\n\n"
-    for i, opt in enumerate(q['options']):
-        text += f"{i+1}. {opt}\n"
+    for i, opt in enumerate(q['options']): text += f"{i+1}. {opt}\n"
     text += f"\n⏱ زمان: {time_limit} ثانیه"
 
     try:
         await context.bot.send_message(chat_id=user_id, text=text)
-        cancel_timer(user_id)
-        active_timers[user_id] = asyncio.create_task(countdown_task(user_id, deadline, context))
-    except TelegramError as e:
-        logger.error(f"Failed to send question: {e}")
+    except TelegramError: pass
 
-# ==================== پردازش پاسخ ====================
 async def handle_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.message.text.strip()
     state = get_user_state(user_id)
     
-    if not state or state.get("finished") or not state.get("current_q_key"):
-        return
-
+    if not state or state.get("finished") or not state.get("current_q_key"): return
     if time.time() > state["question_sent_at"]:
-        await update.message.reply_text("⏱ زمان این سوال تمام شده است.")
-        return
-
+        await update.message.reply_text("⏱ زمان این سوال تمام شده است."); return
     if not text.isdigit() or int(text) not in (1, 2, 3):
-        await update.message.reply_text("لطفاً فقط عدد ۱، ۲ یا ۳ را ارسال کنید.")
-        return
+        await update.message.reply_text("لطفاً فقط عدد ۱، ۲ یا ۳ را ارسال کنید."); return
 
     cancel_timer(user_id)
     lvl, qtext = state["current_q_key"].split(":", 1)
@@ -259,19 +182,15 @@ async def handle_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state["current_q_key"] = ""
     save_user_state(user_id, state)
 
-    if is_correct:
-        await update.message.reply_text("✅ درست بود!")
-    else:
-        await update.message.reply_text(f"❌ نادرست. پاسخ صحیح: {q_data['options'][q_data['answer']]}")
+    if is_correct: await update.message.reply_text("✅ درست بود!")
+    else: await update.message.reply_text(f"❌ نادرست. پاسخ صحیح: {q_data['options'][q_data['answer']]}")
 
-    if len(state["answers"]) >= TOTAL_QUESTIONS:
-        await finish_quiz(user_id, context)
-    else:
-        await send_next_question(user_id, context)
+    if len(state["answers"]) >= TOTAL_QUESTIONS: await finish_quiz(user_id, context)
+    else: await send_next_question(user_id, context)
 
-# ==================== محاسبه سطح و پایان آزمون ====================
 def compute_final_level(answers: list) -> str:
-    stats = defaultdict(lambda: {"correct": 0, "total": 0})
+    stats = {}
+    for lvl in LEVEL_ORDER: stats[lvl] = {"correct": 0, "total": 0}
     for a in answers:
         stats[a["level"]]["total"] += 1
         if a["correct"]: stats[a["level"]]["correct"] += 1
@@ -281,8 +200,7 @@ def compute_final_level(answers: list) -> str:
     for lvl in LEVEL_ORDER:
         if ratios[lvl] is not None and ratios[lvl] >= 0.65:
             idx = LEVEL_INDEX[lvl]
-            if idx == 0 or (ratios[LEVEL_ORDER[idx-1]] is not None and ratios[LEVEL_ORDER[idx-1]] >= 0.50):
-                final = lvl
+            if idx == 0 or (ratios[LEVEL_ORDER[idx-1]] is not None and ratios[LEVEL_ORDER[idx-1]] >= 0.50): final = lvl
     return final
 
 async def finish_quiz(user_id: int, context: ContextTypes.DEFAULT_TYPE):
@@ -291,25 +209,19 @@ async def finish_quiz(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     if not state: return
     final_level = compute_final_level(state["answers"])
 
-    stats = defaultdict(lambda: {"correct": 0, "total": 0})
+    report = "✅ آزمون تمام شد!\n\n📊 نتیجه تفصیلی:\n"
+    stats = {lvl: {"correct": 0, "total": 0} for lvl in LEVEL_ORDER}
     for a in state["answers"]:
         stats[a["level"]]["total"] += 1
         if a["correct"]: stats[a["level"]]["correct"] += 1
-
-    report = "✅ آزمون تمام شد!\n\n📊 نتیجه تفصیلی:\n"
     for lvl in LEVEL_ORDER:
-        if stats[lvl]["total"] > 0:
-            report += f"• {lvl}: {stats[lvl]['correct']} از {stats[lvl]['total']}\n"
+        if stats[lvl]["total"] > 0: report += f"• {lvl}: {stats[lvl]['correct']} از {stats[lvl]['total']}\n"
     report += f"\n🎯 سطح نهایی شما: **{final_level}**\n\n{DESCRIPTIONS[final_level]}"
 
-    try:
-        await context.bot.send_message(chat_id=user_id, text=report, parse_mode='Markdown')
-    except TelegramError as e:
-        logger.error(f"Failed to send report: {e}")
-
+    try: await context.bot.send_message(chat_id=user_id, text=report, parse_mode='Markdown')
+    except TelegramError: pass
     delete_user_state(user_id)
 
-# ==================== دستورات ====================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if not await check_membership(user_id, context):
@@ -317,17 +229,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard.append([InlineKeyboardButton("✅ عضو شدم، بررسی کن", callback_data="check_join")])
         await update.message.reply_text("ابتدا در کانال‌های زیر عضو شوید:", reply_markup=InlineKeyboardMarkup(keyboard))
         return
-    await start_quiz(user_id, context)
-
-async def start_quiz(user_id: int, context: ContextTypes.DEFAULT_TYPE):
+    
     cancel_timer(user_id)
     save_user_state(user_id, {"current_level_idx": 1, "asked": [], "answers": [], "current_q_key": "", "question_sent_at": 0, "finished": False})
     await send_next_question(user_id, context)
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    cancel_timer(user_id)
-    delete_user_state(user_id)
+    cancel_timer(user_id); delete_user_state(user_id)
     await update.message.reply_text("آزمون لغو شد. با /start دوباره شروع کنید.")
 
 async def check_join_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -336,27 +245,34 @@ async def check_join_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     user_id = query.from_user.id
     if await check_membership(user_id, context):
         await query.edit_message_text("✅ عضویت تایید شد! در حال شروع آزمون...")
-        await start_quiz(user_id, context)
+        cancel_timer(user_id)
+        save_user_state(user_id, {"current_level_idx": 1, "asked": [], "answers": [], "current_q_key": "", "question_sent_at": 0, "finished": False})
+        await send_next_question(user_id, context)
     else:
         await query.answer("❌ شما هنوز عضو نشده‌اید!", show_alert=True)
 
-# ==================== اجرای اصلی با Webhook ====================
-if __name__ == '__main__':
-    # اجرای وب‌سرور Flask در یک Thread جداگانه برای بیدار نگه داشتن رندر
-    threading.Thread(target=run_flask, daemon=True).start()
+# ==================== وب‌سرور Flask برای Vercel ====================
+app = Flask(__name__)
 
-    # ساخت اپلیکیشن تلگرام
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("cancel", cancel))
-    app.add_handler(CallbackQueryHandler(check_join_callback, pattern="check_join"))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_answer))
+# ساخت اپلیکیشن پایتون تلگرام
+telegram_app = ApplicationBuilder().token(BOT_TOKEN).build()
+telegram_app.add_handler(CommandHandler("start", start))
+telegram_app.add_handler(CommandHandler("cancel", cancel))
+telegram_app.add_handler(CallbackQueryHandler(check_join_callback, pattern="check_join"))
+telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_answer))
 
-    # راه‌اندازی Webhook
-    logger.info(f"Starting webhook on {RENDER_EXTERNAL_URL}")
-    app.run_webhook(
-        listen="0.0.0.0",
-        port=int(os.environ.get('PORT', 8080)),
-        url_path=BOT_TOKEN,
-        webhook_url=f"{RENDER_EXTERNAL_URL}/{BOT_TOKEN}"
-)
+@app.route('/', methods=['POST'])
+def webhook():
+    if request.method == "POST":
+        # تبدیل درخواست وب‌سرور به آپدیت تلگرام
+        update = Update.de_json(request.get_json(force=True), telegram_app.bot)
+        # اجرای آپدیت
+        telegram_app.update_queue.put_nowait(update)
+        return "ok", 200
+    return "Bot is running", 200
+
+@app.route('/', methods=['GET'])
+def index():
+    # این آدرس وقتی در مرورگر باز شود، وب‌هوک را ست می‌کند
+    telegram_app.bot.set_webhook(url=f"{WEBHOOK_URL}/{BOT_TOKEN}")
+    return "Webhook set successfully!", 200
