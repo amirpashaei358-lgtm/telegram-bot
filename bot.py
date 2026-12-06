@@ -11,9 +11,9 @@ from telegram.ext import (
 from telegram.error import TelegramError, Forbidden
 
 # ==================== تنظیمات ====================
-BOT_TOKEN = "توکن_ربات_خود_را_اینجا_بگذارید"
+BOT_TOKEN = "9130831798:AAFMLM77Rz1E4xpTDRgQzVihcvXVfSDS-3E"
 CHANNEL_IDS = ["@your_channel_1", "-1001234567890"]
-CHANNEL_LINKS = ["https://t.me/your_channel_1", "https://t.me/your_channel_2"]
+CHANNEL_LINKS = ["https://t.me/testenglishamir", "https://t.me/Englishlearningvocabulary"]
 
 # ⚠️ این آدرس را بعد از ساخت پروژه در Vercel اینجا بگذارید
 WEBHOOK_URL = "https://your-vercel-app.vercel.app" 
